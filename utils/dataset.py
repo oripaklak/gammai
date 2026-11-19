@@ -3,7 +3,8 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.utils.data.distributed import DistributedSampler
-from utils.helpers import normalize, normalize_coeffs
+from utils.helpers import normalize
+from utils.spectrum_analysis.calibration import normalize_coeffs
 
 
 class SignalDataset(torch.utils.data.Dataset):

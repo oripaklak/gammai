@@ -11,7 +11,7 @@ import numpy as np
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 try:
-    from utils.helpers import compute_energies
+    from utils.spectrum_analysis.calibration import compute_energies
 except ImportError:
     def compute_energies(coeffs, L):
         ch = np.arange(L, dtype=np.float32)
