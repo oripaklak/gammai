@@ -8,6 +8,7 @@ Recent advances in data processing and machine learning have greatly improved th
 - [Requirements](#requirements)
 - [Project Structure](#project-structure)
 - [Data Processing Pipeline](#data-processing-pipeline)
+- [Spectrum Analysis (Peaks & Isotopes)](#spectrum-analysis-peaks--isotopes)
 - [Model Training](#model-training)
 - [Model Inference](#model-inference)
 - [Data Retrieval & Memorization Check](#data-retrieval--memorization-check)
@@ -44,6 +45,7 @@ project_root/
 +-- results/                 <-- Generated spectra arrays and plots organized by specific inference runs
 +-- scripts/                 <-- Core execution scripts for training, inference, and latent space visualization
 +-- utils/                   <-- Shared helper functions (helpers.py), metrics.py, and dataloaders (dataset.py)
+|   +-- spectrum_analysis/   <-- Peak extraction, isotope identification, secondary-peak notes, intensity check
 +-- wandb/                   <-- Weights & Biases local sync directories, debug logs, and crash reports
 +-- README.md                <-- Project documentation
 ```
@@ -70,6 +72,42 @@ Reads the standardized `.txt` files from the `spectra/` directory and compiles t
 ```bash
 python analyze_files/create_save_data_matrix.py
 ```
+
+## Spectrum Analysis (Peaks & Isotopes)
+All spectrum-analysis code lives in `utils/spectrum_analysis/`:
+
+| Module | Contents |
+| --- | --- |
+| `peak_extraction.py` | `extract_gamma_peaks` (Anscombe + Savitzky-Golay + `find_peaks`) and `extract_gamma_peaks_smoothed` (Mariscotti smoothed second difference + Gaussian fits) |
+| `peak_io.py` | `save_extracted_peaks_to_files`, `save_extracted_peaks_to_files_smoothed` (one `.txt` report) and `load_peaks` (reads the `.txt`, or a legacy `.csv`) |
+| `isotope_identification.py` | `extract_isotopes`, `load_isotope_dict` |
+| `secondary_peaks.py` | One `check_*` function per phenomenon (escape, annihilation, X-ray escape, fluorescence, Compton edge, backscatter, true / gamma+X / random summing, LLD threshold, background & activation, statistical artefacts) |
+| `intensity_check.py` | `check_intensity_consistency`: do peak areas follow the NuDat intensities after efficiency correction? |
+| `calibration.py` | `compute_energies`, `normalize_coeffs`, `unnormalize_coeffs`, `resolve_calibration` |
+
+**Extract peaks, identify isotopes and plot a single spectrum:**
+```bash
+# Savitzky-Golay version (default)
+python scripts/extract_and_plot_peaks.py data/BAQ/spectra_txt/Y88-CMI2020-5cm-150321-50.txt --method savgol
+
+# Mariscotti smoothing version
+python scripts/extract_and_plot_peaks.py data/BAQ/spectra_txt/Y88-CMI2020-5cm-150321-50.txt --method smoothed --fwhm 8
+```
+Outputs are written to `results/extracted_peaks/<spectrum name>/<method>/`:
+`<name>_peaks.txt`, `<name>_isotopes.json` and `<name>_spectrum.png`.
+
+`<name>_isotopes.json` contains:
+* `<isotope>`: matched peak energies.
+* `secondary_peaks`: notes explaining peaks that are not emission lines, e.g.
+  `"813.47": ["[supported] Double escape (DEP): of 1835.46 keV (88Y); expected 813.46 keV, delta = +0.01 keV."]`.
+  `[supported]` = tight energy match with the expected shape; `[possible]` = looser match or needs a background / settings check.
+* `doesn't belong to any isotopes`: peaks with no explanation at all.
+* `intensity_consistency`: per isotope a `verdict`, a `consistency_score` (0-1, chi-square p-value) and a per-line table.
+  Lines that NuDat says should be clearly visible but are missing lower the score.
+
+>**Note:** The intensity check uses a generic HPGe efficiency curve by default. If you have a measured efficiency calibration, pass it as `extract_isotopes(..., efficiency=(energies_keV, efficiencies), rel_sys_unc=0.05)`.
+
+>**Note:** Calibration coefficients are treated as raw keV coefficients unless `--bounds-path` is given, in which case they are un-normalised with that bounds file first.
 
 ## Model Training
 Before training, you can calculate the baseline Fréchet Distance (FD) and Kernel Inception Distance (KID) scores to establish target metrics for your dataset.
