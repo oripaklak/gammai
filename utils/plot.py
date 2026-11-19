@@ -5,6 +5,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from . import helpers
+from .spectrum_analysis import compute_energies, get_peak_extractor, resolve_calibration, unnormalize_coeffs
 
 def plot_noise_schedule(beta, alpha_bar, run_dir):
     """Generates and saves visual plots for the diffusion noise schedules."""
@@ -50,31 +51,37 @@ def plot_and_save_spectra(
     generated_counts,
     save_dir,
     model_name,
-    gen_coeffs=None,
+    calib_coeffs=None,
     detect_peaks=False,
-    confidence_factor=3.5,
-    fwhm=10.0,
-    min_distance=50,
+    peak_method="smoothed",
     bounds_path=None,
+    **peak_kwargs,
 ):
-    """Plots final generated spectra in Energy (keV) space, optionally overlaying
+    """Plots spectra in Energy (keV) space, optionally overlaying extracted peaks.
 
-    peaks extracted via Mariscotti's second-difference method (Fearn et al., 2022).
+    Args:
+        peak_method: 'savgol' -> ``extract_gamma_peaks`` (min_prominence, min_distance, window_len)
+                     'smoothed' -> ``extract_gamma_peaks_smoothed`` (confidence_factor, fwhm,
+                     smoothing_iterations, min_distance, min_energy)
+        bounds_path: only if ``calib_coeffs`` are min-max normalised.
+        **peak_kwargs: forwarded to the chosen extractor.
     """
     os.makedirs(save_dir, exist_ok=True)
     num_samples = len(generated_counts)
+    extractor = get_peak_extractor(peak_method) if detect_peaks else None
 
     for i in range(num_samples):
         spectrum = generated_counts[i]
-        coeffs = gen_coeffs[i] if gen_coeffs is not None else None
+        coeffs = calib_coeffs[i] if calib_coeffs is not None else None
+        raw_coeffs = resolve_calibration(coeffs, bounds_path)
 
         L = len(spectrum)
         channels = np.arange(L)
 
         fig, ax = plt.subplots(figsize=(12, 4.5))
 
-        if coeffs is not None and len(coeffs) == 4:
-            x_axis = helpers.compute_energies(coeffs, L)
+        if raw_coeffs is not None and len(raw_coeffs) >= 2:
+            x_axis = compute_energies(raw_coeffs, L)
             x_label = "Energy (keV)"
             max_e = np.max(x_axis) if len(x_axis) > 0 else 3000.0
             xlim_right = float(np.clip(max_e, 30.0, 3000.0))
@@ -95,12 +102,11 @@ def plot_and_save_spectra(
 
         energies, counts = [], []
         if detect_peaks:
-            peaks_data = helpers.extract_gamma_peaks(
+            peaks_data = extractor(
                 spectrum,
                 calib_coeffs=coeffs,
-                confidence_factor=confidence_factor,
-                fwhm=fwhm,
                 bounds_path=bounds_path,
+                **peak_kwargs,
             )
 
             energies = peaks_data["energies"]
@@ -111,7 +117,7 @@ def plot_and_save_spectra(
             counts = counts[sorted_order]
 
             for idx, (p_x, p_y) in enumerate(zip(energies, counts)):
-                if coeffs is not None and (p_x < 0.0 or p_x > 3000.0):
+                if raw_coeffs is not None and (p_x < 0.0 or p_x > 3000.0):
                     continue
                 y_val = max(p_y, 1e-1)
                 stagger_level = idx % 3
@@ -190,12 +196,12 @@ def plot_diffusion_step(
             bounds_path = "data/Baq/global_calib_bounds.json"
 
         try:
-            coeffs = helpers.unnormalize_coeffs(calib_np, bounds_path=str(bounds_path))
+            coeffs = unnormalize_coeffs(calib_np, bounds_path=str(bounds_path))
         except Exception:
             coeffs = calib_np
 
         # Always evaluate energies in keV when calib_params are present
-        x_axis = helpers.compute_energies(coeffs, L)
+        x_axis = compute_energies(coeffs, L)
         x_label = "Energy (keV)"
         title_ext = " | Calibrated"
 
