@@ -14,6 +14,7 @@ from models.compressor import create_compressor
 from models.diffwave import DiffWave
 import utils.helpers as helpers
 from utils.plot import plot_and_save_spectra, plot_diffusion_step
+from utils.spectrum_analysis import save_extracted_peaks_to_files_smoothed, unnormalize_coeffs
 
 
 def run_reverse_diffusion_loop(
@@ -313,9 +314,9 @@ def execute_inference_pipeline(
 
     if gen_coeffs_norm is not None:
         try:
-            gen_coeffs = helpers.unnormalize_coeffs(gen_coeffs_norm, bounds_path=str(bounds_path))
+            gen_coeffs = unnormalize_coeffs(gen_coeffs_norm, bounds_path=str(bounds_path))
         except TypeError:
-            gen_coeffs = helpers.unnormalize_coeffs(gen_coeffs_norm)
+            gen_coeffs = unnormalize_coeffs(gen_coeffs_norm)
     else:
         gen_coeffs = None
 
@@ -393,12 +394,14 @@ def main(args):
         generated_counts,
         save_dir,
         model_name,
-        gen_coeffs=gen_coeffs if is_calib else None,
+        calib_coeffs=gen_coeffs if is_calib else None,
         detect_peaks=detect_peaks,
+        peak_method="smoothed",
+        # gen_coeffs are already un-normalised above -> no bounds_path here
+        bounds_path=None,
         confidence_factor=confidence_factor,
         fwhm=fwhm,
         min_distance=min_distance,
-        bounds_path=bounds_path if is_calib else None,
     )
 
     if is_calib and gen_coeffs is not None:
@@ -407,13 +410,13 @@ def main(args):
         )
 
     if detect_peaks:
-        extracted_records = helpers.save_extracted_peaks_to_files(
+        save_extracted_peaks_to_files_smoothed(
             generated_counts,
             save_dir,
-            gen_coeffs=gen_coeffs if is_calib else None,
+            calib_coeffs=gen_coeffs if is_calib else None,
             confidence_factor=confidence_factor,
             fwhm=fwhm,
-            bounds_path=bounds_path if is_calib else None,
+            bounds_path=None,  # gen_coeffs are already un-normalised
             min_energy=300.0 if is_calib else 0.0,
             min_distance=max(10, int(round(fwhm * 1.5))),
         )
