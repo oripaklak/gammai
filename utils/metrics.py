@@ -180,7 +180,10 @@ def calculate_f_mem(gen_data, real_data, k=1 / 3):
     return f_mem_percentage
 
 def calculate_peak_identification_rate(gen_data, gen_coeffs, args):
-
+    
+    if gen_coeffs is None:
+        raise ValueError("gen_coeffs is required to convert channels to keV.")
+    
     # Load NuDat gamma database
     nudat_db = load_isotope_dict(DEFAULT_NUDAT_PATH)
 
@@ -231,7 +234,12 @@ def calculate_peak_identification_rate(gen_data, gen_coeffs, args):
     iso_json_path = output_dir / f"{stem}_isotopes.json"
     with open(iso_json_path, "w", encoding="utf-8") as jf:
         json.dump(isotope_dict, jf, indent=2)
-        
+
+    return (
+        float(np.mean(rates_without_secondary)),
+        float(np.mean(rates_with_secondary)),
+    )
+
     
 
 if __name__ == "__main__":
