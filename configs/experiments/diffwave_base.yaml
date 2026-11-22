@@ -50,6 +50,7 @@ training:
 
 evaluation:
   eval_freq: 2000
+  sample_real_coeffs: false   # true: condition eval samples on real calibrations from coeff_matrix.npy
 
 generation:
   model_path: "experiments/stable_diff_ld2048_9M_IAEA_BAQ_L36C128_cosine0.01_bs16_lr2e-4_steps200k_film-pre_proj_nda0.01_s40/checkpoints/weights.pt"
@@ -73,3 +74,15 @@ paths:
 
 metrics:
   f_mem_threshold: 0.5
+  peak_identification:         # eval/peak_identification(_verified), eval/line_completeness (utils/metrics.py)
+    enabled: true
+    method: "savgol"           # "savgol" or "smoothed"
+    peak_kwargs: {}            # extractor overrides, e.g. {min_prominence: 3.5, window_len: 13}
+    intensity_threshold: 10.0  # NuDat intensity (%) threshold for matching
+    energy_tol: 1.5            # keV
+    min_energy: 40.0           # keV, peaks below are ignored
+    count_secondary: true      # count well-supported escape / sum / annihilation peaks
+    accept_single_line: false  # single-line isotopes cannot be verified by the intensity check
+    min_line_intensity: 1.0    # weakest NuDat line (%) used by the intensity check / completeness
+    completeness_use_efficiency: false  # rank lines by I*eps(E) instead of I
+    max_samples: 100           # spectra evaluated per eval step (runtime control)

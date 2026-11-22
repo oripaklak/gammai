@@ -62,6 +62,9 @@ def _match_isotope_lines(
     return matches
 
 
+match_isotope_lines = _match_isotope_lines  # public name
+
+
 def _match_sample_isotopes(
     energies: list[float],
     nudat_db: dict[str, list[dict]],

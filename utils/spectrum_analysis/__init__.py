@@ -15,13 +15,18 @@ from .calibration import (
     resolve_calibration,
     unnormalize_coeffs,
 )
-from .intensity_check import check_intensity_consistency
+from .intensity_check import (
+    check_intensity_consistency,
+    estimate_relative_efficiency,
+    observed_relative_intensities,
+)
 from .isotope_identification import (
     INTENSITY_KEY,
     SECONDARY_KEY,
     UNASSIGNED_KEY,
     extract_isotopes,
     load_isotope_dict,
+    match_isotope_lines,
 )
 from .peak_extraction import (
     PEAK_EXTRACTORS,
@@ -30,6 +35,7 @@ from .peak_extraction import (
     gaussian,
     get_peak_extractor,
 )
+from .peak_metrics import default_relative_efficiency, make_efficiency
 from .peak_io import (
     load_peaks,
     save_extracted_peaks_to_files,
@@ -38,6 +44,7 @@ from .peak_io import (
 from .secondary_peaks import (
     ALL_CHECKS,
     annotate_secondary_peaks,
+    estimate_calibration_offset,
     check_annihilation,
     check_background_activation,
     check_backscatter,

@@ -202,3 +202,76 @@ def check_intensity_consistency(
             "lines": all_rows,
         }
     return report
+
+
+# ---------------------------------------------------------------------------
+# Explicit counts <-> intensity translation
+# ---------------------------------------------------------------------------
+def observed_relative_intensities(spectrum, coeffs, lines, efficiency=None, calib_offset=0.0,
+                                  peak_energies=None):
+    """Translates measured peak counts into *relative* emission intensities.
+
+    For every line j:   I_obs,j  ~  N_j / eps(E_j)
+    where N_j is the background-subtracted net area measured on the raw channels
+    and eps is the relative full-energy-peak efficiency. The result is scaled so
+    that sum(I_obs) == sum(I_NuDat) over the lines, i.e. it is directly comparable
+    to the NuDat intensities (%). Absolute activity / live time / solid angle
+    cancel in the ratio, which is why only the *shape* of eps(E) is needed.
+
+    Args:
+        lines: list of (energy_keV, nudat_intensity_pct), or NuDat line dicts.
+        efficiency: None (generic HPGe shape), callable eps(E), or (energies, effs).
+    Returns:
+        list of dicts: energy, nudat_intensity, net_area, net_area_unc,
+        rel_efficiency, observed_intensity, observed_intensity_unc.
+    """
+    spectrum = np.asarray(spectrum, dtype=float)
+    L = len(spectrum)
+    eps = make_efficiency(efficiency)
+    avoid = [energy_to_channel(e, coeffs, L) for e in (peak_energies or [])]
+    rows = []
+    for ln in lines:
+        e, i = (float(ln["energy"]), float(ln["intensity"])) if isinstance(ln, dict) else map(float, ln)
+        ch = int(round(energy_to_channel(e + calib_offset, coeffs, L)))
+        m = measure_peak(spectrum, e, coeffs, channel=ch, avoid_channels=avoid)
+        eff = float(eps(e))
+        rows.append({"energy": e, "nudat_intensity": i, "net_area": m["net_area"],
+                     "net_area_unc": m["net_area_unc"], "rel_efficiency": eff,
+                     "raw": m["net_area"] / eff, "raw_unc": m["net_area_unc"] / eff})
+    total_raw = sum(max(r["raw"], 0.0) for r in rows)
+    scale = sum(r["nudat_intensity"] for r in rows) / total_raw if total_raw > 0 else 0.0
+    for r in rows:
+        r["observed_intensity"] = r.pop("raw") * scale
+        r["observed_intensity_unc"] = r.pop("raw_unc") * scale
+    return rows
+
+
+def estimate_relative_efficiency(spectrum, coeffs, lines, calib_offset=0.0, peak_energies=None,
+                                 degree=2, min_significance=5.0):
+    """Builds a relative efficiency curve from a spectrum of a KNOWN multi-line
+    source (e.g. 152Eu, 133Ba, 88Y): eps_j ~ N_j / I_j, fitted in log-log space
+    with a polynomial of ``degree``.
+
+    Returns (curve, points): ``curve`` is a callable eps(E) that can be passed as
+    ``efficiency=`` everywhere; ``points`` = (energies, efficiencies) of the
+    individual lines (also accepted as ``efficiency=``). Use only lines without
+    strong true-coincidence summing for the best curve.
+    """
+    rows = observed_relative_intensities(spectrum, coeffs, lines, efficiency=lambda e: 1.0,
+                                         calib_offset=calib_offset, peak_energies=peak_energies)
+    good = [r for r in rows if r["net_area"] > min_significance * r["net_area_unc"] and r["nudat_intensity"] > 0]
+    if len(good) < 2:
+        raise ValueError("Need at least two significant lines to estimate an efficiency curve.")
+    e = np.array([r["energy"] for r in good])
+    eff = np.array([r["net_area"] / r["nudat_intensity"] for r in good])
+    eff = eff / eff.max()
+    deg = int(min(degree, len(good) - 1))
+    w = np.array([r["net_area"] / r["net_area_unc"] for r in good])
+    poly = np.polyfit(np.log(e), np.log(eff), deg, w=w)
+    e_lo, e_hi = e.min(), e.max()
+
+    def curve(energy_kev):
+        x = np.log(np.clip(np.asarray(energy_kev, dtype=float), e_lo, e_hi))  # no wild extrapolation
+        return np.exp(np.polyval(poly, x))
+
+    return curve, (e, eff)

@@ -1,6 +1,7 @@
 import argparse
 import os
-import sys 
+import sys
+from pathlib import Path
 
 import numpy as np
 from scipy import linalg
@@ -12,12 +13,18 @@ from sklearn.neighbors import NearestNeighbors
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-    
-from utils.spectrum_analysis import (
-    INTENSITY_KEY,
-    PEAK_SAVERS,
-    extract_isotopes,
+
+from utils.spectrum_analysis import (  # noqa: E402
+    annotate_secondary_peaks,
+    check_intensity_consistency,
+    compute_energies,
+    estimate_calibration_offset,
+    get_peak_extractor,
     load_isotope_dict,
+    load_peaks,
+    make_efficiency,
+    match_isotope_lines,
+    resolve_calibration,
 )
 
 DEFAULT_NUDAT_PATH = PROJECT_ROOT / "data" / "nudat_gamma.json"
@@ -44,7 +51,10 @@ def calculate_fid(real_data, gen_data, eps=1e-6, n_components=128):
     diff = mu1 - mu2
 
     # Calculate square root of product of covariances
-    covmean, _ = linalg.sqrtm(sigma1.dot(sigma2), disp=False)
+    try:
+        covmean, _ = linalg.sqrtm(sigma1.dot(sigma2), disp=False)
+    except TypeError:  # SciPy >= 1.16 removed the ``disp`` argument
+        covmean = linalg.sqrtm(sigma1.dot(sigma2))
 
     if not np.isfinite(covmean).all():
         offset = np.eye(sigma1.shape[0]) * eps
@@ -179,68 +189,291 @@ def calculate_f_mem(gen_data, real_data, k=1 / 3):
 
     return f_mem_percentage
 
-def calculate_peak_identification_rate(gen_data, gen_coeffs, args):
-    
+# ---------------------------------------------------------------------------
+# Peak / isotope identification metrics
+# ---------------------------------------------------------------------------
+DEFAULT_PEAK_KWARGS = {
+    "savgol": {"min_prominence": 3.5, "min_distance": 20, "window_len": 13},
+    "smoothed": {"fwhm": 8.0, "confidence_factor": 3.5, "smoothing_iterations": 5, "min_distance": 20},
+}
+_NUDAT_CACHE = {}
+
+
+def _load_nudat(nudat_path):
+    key = str(nudat_path)
+    if key not in _NUDAT_CACHE:
+        _NUDAT_CACHE[key] = load_isotope_dict(nudat_path)
+    return _NUDAT_CACHE[key]
+
+
+def passed_intensity_check(report_entry, accept_single_line=False):
+    """True if the intensity check verified the isotope: ratios consistent AND
+    no expected line missing. Single-line isotopes cannot be verified."""
+    verdict = report_entry.get("verdict", "")
+    if verdict.startswith("single line"):
+        return accept_single_line and "missing" not in verdict
+    return verdict.startswith("consistent") and "missing" not in verdict
+
+
+def _supported_secondary_energies(notes):
+    """Peaks with a well-supported physical explanation ("[supported]", never
+    "possible" or "statistical fluctuation")."""
+    out = set()
+    for e_str, texts in notes.items():
+        if any("[supported]" in t and "Statistical" not in t and not t.startswith("Assigned to") for t in texts):
+            out.add(round(float(e_str), 2))
+    return out
+
+
+def _line_completeness(isotopes, nudat_db, energies, offset, energy_tol, min_energy, e_max,
+                       min_line_intensity, efficiency, resolve_kev=None):
+    """For each isotope: take its WEAKEST detected line; every line of that isotope
+    that is STRONGER should be present too. Each missing stronger line lowers the rate.
+
+    Strength = NuDat intensity I (efficiency=None, no detector model needed) or
+    I * eps(E) when an efficiency is given (then a strong line at an energy where
+    the detector is insensitive is not demanded).
+    A stronger line that lies closer to another detected peak than the extractor can
+    resolve (``resolve_kev(E)``) is "unresolved", not missing, and is left out.
+    Returns {iso: {"expected": n, "found": n, "missing": [...], "anchor_keV": E}}.
+    """
+    eps = make_efficiency(efficiency) if efficiency is not None else None
+    out = {}
+    for iso in isotopes:
+        lines = []
+        for ln in nudat_db.get(iso, []):
+            e, i = ln.get("energy"), ln.get("intensity")
+            if e is None or i is None:
+                continue
+            e, i = float(e), float(i)
+            if i < min_line_intensity or not (min_energy <= e <= e_max):
+                continue
+            strength = i * float(eps(e)) if eps is not None else i
+            d = min((abs(o - (e + offset)) for o in energies), default=np.inf)
+            found = d <= energy_tol
+            unresolved = (not found) and resolve_kev is not None and d < resolve_kev(e)
+            if not unresolved:
+                lines.append((e, i, strength, found))
+        detected = [ln for ln in lines if ln[3]]
+        if not detected:
+            continue
+        anchor = min(detected, key=lambda ln: ln[2])
+        stronger = [ln for ln in lines if ln[2] > anchor[2]]
+        missing = [ln for ln in stronger if not ln[3]]
+        out[iso] = {
+            "anchor_keV": round(anchor[0], 2),
+            "anchor_intensity_pct": anchor[1],
+            "expected": len(stronger),
+            "found": len(stronger) - len(missing),
+            "missing": [{"energy_keV": round(e, 2), "intensity_pct": i} for e, i, _, _ in missing],
+        }
+    return out
+
+
+def _analyze_spectrum(counts, coeffs, nudat_db, extractor, peak_kwargs, cfg):
+    """Every identification statistic for ONE spectrum (raw counts, raw keV coefficients)."""
+    peaks = extractor(counts, calib_coeffs=coeffs, **peak_kwargs)
+    records = load_peaks(peaks).get(1, [])
+    energies = [p["energy"] for p in records]
+    counted = [e for e in energies if e >= cfg["min_energy"]]  # LLD / X-ray region excluded
+    empty = {"n_peaks": len(counted), "all": {"n_id": 0, "isotopes": []}, "verified": {"n_id": 0, "isotopes": []},
+             "completeness": {}}
+    if not counted:
+        return empty
+
+    isotope_lines = match_isotope_lines(
+        energies, nudat_db, cfg["intensity_threshold"], cfg["energy_tol"], cfg["min_energy"], cfg["require_all"]
+    )
+    if not isotope_lines:
+        return empty
+    offset = estimate_calibration_offset(isotope_lines)
+    by_energy = {}
+    for iso, lines in isotope_lines.items():
+        for m in lines:
+            by_energy.setdefault(m["obs_energy"], []).append(iso)
+
+    report = check_intensity_consistency(
+        counts, coeffs, isotope_lines, nudat_db=nudat_db, isotopes_by_energy=by_energy,
+        calib_offset=offset, efficiency=cfg["efficiency"], rel_sys_unc=cfg["rel_sys_unc"],
+        min_line_intensity=cfg["min_line_intensity"], min_energy=cfg["min_energy"],
+        peak_energies=energies, energy_tol=cfg["energy_tol"],
+    )
+    all_isos = set(isotope_lines)
+    verified = {iso for iso in all_isos if passed_intensity_check(report.get(iso, {}), cfg["accept_single_line"])}
+
+    result = {"n_peaks": len(counted), "intensity_report": report}
+    for name, accepted in (("all", all_isos), ("verified", verified)):
+        iso_peaks = {round(m["obs_energy"], 2) for iso in accepted for m in isotope_lines[iso]}
+        sec_peaks = set()
+        if cfg["count_secondary"] and accepted:
+            notes, _, _ = annotate_secondary_peaks(
+                records, isotope_lines, nudat_db=nudat_db, spectrum=counts, coeffs=coeffs,
+                energy_tol=cfg["energy_tol"], doubtful_isotopes=all_isos - accepted,
+            )
+            sec_peaks = _supported_secondary_energies(notes) - iso_peaks
+        n_iso = sum(1 for e in counted if round(e, 2) in iso_peaks)
+        n_sec = sum(1 for e in counted if round(e, 2) in sec_peaks)
+        result[name] = {"n_id": n_iso + n_sec, "n_iso": n_iso, "n_sec": n_sec, "isotopes": sorted(accepted)}
+
+    x_axis = compute_energies(coeffs, len(counts))
+    e_max = float(x_axis[-1]) - 5.0
+    min_dist_ch = float(peak_kwargs.get("min_distance", 0))
+    slope = np.gradient(x_axis)
+
+    def resolve_kev(e):  # closest separation the extractor can still report as two peaks
+        ch = int(np.clip(np.searchsorted(x_axis, e), 0, len(x_axis) - 1))
+        return max(min_dist_ch * slope[ch], 2.0 * cfg["energy_tol"])
+
+    result["completeness"] = _line_completeness(
+        sorted(all_isos), nudat_db, energies, offset, cfg["energy_tol"], cfg["min_energy"], e_max,
+        cfg["min_line_intensity"], cfg["completeness_efficiency"], resolve_kev=resolve_kev,
+    )
+    return result
+
+
+def calculate_identification_metrics(
+    gen_data,
+    gen_coeffs,
+    max_val=None,
+    bounds_path=None,
+    nudat_path=DEFAULT_NUDAT_PATH,
+    method="savgol",
+    peak_kwargs=None,
+    intensity_threshold=10.0,
+    energy_tol=1.5,
+    min_energy=40.0,
+    require_all=True,
+    count_secondary=True,
+    accept_single_line=False,
+    min_line_intensity=1.0,
+    efficiency=None,
+    rel_sys_unc=0.2,
+    completeness_use_efficiency=False,
+    max_samples=None,
+    verbose=True,
+):
+    """Runs peak extraction + isotope matching + intensity check ONCE per spectrum
+    and returns all identification metrics (percentages):
+
+    * ``peak_identification_rate``           - % of peaks that are lines of ANY matched isotope
+    * ``verified_peak_identification_rate``  - % of peaks that are lines of isotopes that PASSED
+                                               the intensity check (consistent ratios, nothing missing)
+    * ``line_completeness_rate``             - for every matched isotope, % of its lines that are
+                                               stronger than its weakest detected line and are present
+    (+ "_isotope_lines_only" variants without secondary peaks, and pooled values).
+
+    Rates are averaged per spectrum (spectra without peaks / without testable lines are skipped).
+
+    Args:
+        gen_data: [N, L] spectra; training space (log1p / max_val) if ``max_val`` is given,
+            raw counts otherwise.
+        gen_coeffs: [N, P] or [P] calibration; min-max normalised if ``bounds_path`` is given.
+        count_secondary: add well-supported escape / sum / annihilation peaks of the
+            accepted isotopes to the identified peaks.
+        accept_single_line: count single-line isotopes (untestable) as verified.
+        min_line_intensity: weakest NuDat line (%) used by the intensity check and completeness.
+        efficiency: detector efficiency for the intensity check (None = generic HPGe shape).
+        completeness_use_efficiency: rank lines by I * eps(E) instead of I in the completeness metric.
+        max_samples: evaluate only the first N spectra.
+    """
+    nan = float("nan")
     if gen_coeffs is None:
-        raise ValueError("gen_coeffs is required to convert channels to keV.")
-    
-    # Load NuDat gamma database
-    nudat_db = load_isotope_dict(DEFAULT_NUDAT_PATH)
+        if verbose:
+            print("   [PeakID] No calibration coefficients -> energies unknown, skipping.")
+        return {k: nan for k in ("peak_identification_rate", "verified_peak_identification_rate",
+                                 "line_completeness_rate")}
 
-    # Extract peaks and save them as one .txt report
-    if args.method == "savgol":
-        peak_kwargs = dict(
-            min_prominence=args.min_prominence,
-            min_distance=args.min_distance,
-            window_len=args.window_len,
-        )
-    else:
-        peak_kwargs = dict(
-            confidence_factor=args.confidence_factor,
-            fwhm=args.fwhm,
-            smoothing_iterations=args.smoothing_iterations,
-            min_distance=args.min_distance,
-            min_energy=args.extract_min_energy,
-        )
+    data = np.asarray(gen_data, dtype=np.float64)
+    if data.ndim == 1:
+        data = data[np.newaxis, :]
+    if max_samples is not None:
+        data = data[:max_samples]
+    counts_all = np.expm1(np.clip(data, 0.0, None) * max_val) if max_val is not None else np.clip(data, 0.0, None)
 
-    peaks_txt_path = "temp.txt"
-    PEAK_SAVERS[args.method](
-        gen_data,
-        save_dir=str(output_dir),
-        calib_coeffs=gen_coeffs,
-        bounds_path=args.bounds_path,
-        filename=peaks_txt_path.name,
-        **peak_kwargs,
+    coeffs_all = np.asarray(gen_coeffs, dtype=np.float64)
+    if coeffs_all.ndim == 1:
+        coeffs_all = np.repeat(coeffs_all[np.newaxis, :], len(counts_all), axis=0)
+    coeffs_all = np.stack([resolve_calibration(c, bounds_path) for c in coeffs_all[: len(counts_all)]])
+
+    cfg = dict(
+        intensity_threshold=intensity_threshold, energy_tol=energy_tol, min_energy=min_energy,
+        require_all=require_all, count_secondary=count_secondary, accept_single_line=accept_single_line,
+        min_line_intensity=min(min_line_intensity, intensity_threshold), efficiency=efficiency,
+        rel_sys_unc=rel_sys_unc, completeness_efficiency=efficiency if completeness_use_efficiency else None,
     )
+    nudat_db = _load_nudat(nudat_path)
+    extractor = get_peak_extractor(method)
+    peak_kwargs = {**DEFAULT_PEAK_KWARGS[method], **(peak_kwargs or {})}
 
-    # Identify isotopes, explain leftover peaks, check intensities
-    if nudat_db is not None and calib_coeffs is not None:
-        isotope_dict = extract_isotopes(
-            peaks_txt_path,
-            nudat_db,
-            intensity_threshold=args.intensity_threshold,
-            energy_tol=args.energy_tol,
-            min_energy=args.min_energy,
-            require_all=not args.allow_partial_lines,
-            spectra=spectra_batch,
-            calib_coeffs=gen_coeffs,
-            bounds_path=args.bounds_path,
-            annotate_secondary=true,
-            check_intensities=false,
+    stats = [_analyze_spectrum(c, k, nudat_db, extractor, peak_kwargs, cfg) for c, k in zip(counts_all, coeffs_all)]
+
+    def mean_pct(pairs):
+        vals = [100.0 * a / b for a, b in pairs if b > 0]
+        return float(np.mean(vals)) if vals else 0.0
+
+    def pooled_pct(pairs):
+        a, b = sum(p[0] for p in pairs), sum(p[1] for p in pairs)
+        return 100.0 * a / b if b else 0.0
+
+    details = {}
+    for name, key in (("peak_identification_rate", "all"), ("verified_peak_identification_rate", "verified")):
+        pairs = [(s[key]["n_id"], s["n_peaks"]) for s in stats]
+        details[name] = mean_pct(pairs)
+        details[name + "_pooled"] = pooled_pct(pairs)
+        details[name + "_isotope_lines_only"] = mean_pct([(s[key].get("n_iso", 0), s["n_peaks"]) for s in stats])
+
+    # Completeness: per spectrum, the mean over isotopes of found/expected (so an isotope
+    # with hundreds of lines does not dominate), then the mean over spectra.
+    per_spec = []
+    for s in stats:
+        fr = [c["found"] / c["expected"] for c in s["completeness"].values() if c["expected"] > 0]
+        if fr:
+            per_spec.append(100.0 * float(np.mean(fr)))
+    comp_pairs = [
+        (sum(c["found"] for c in s["completeness"].values()), sum(c["expected"] for c in s["completeness"].values()))
+        for s in stats
+    ]
+    details["line_completeness_rate"] = float(np.mean(per_spec)) if per_spec else 0.0
+    details["line_completeness_rate_pooled"] = pooled_pct(comp_pairs)
+    details["spectra_with_testable_lines"] = len(per_spec)
+
+    details["mean_peaks_per_spectrum"] = float(np.mean([s["n_peaks"] for s in stats])) if stats else 0.0
+    details["mean_matched_isotopes"] = float(np.mean([len(s["all"]["isotopes"]) for s in stats])) if stats else 0.0
+    details["mean_verified_isotopes"] = float(np.mean([len(s["verified"]["isotopes"]) for s in stats])) if stats else 0.0
+    details["spectra_without_peaks"] = sum(1 for s in stats if s["n_peaks"] == 0)
+    details["num_spectra"] = len(stats)
+    details["per_spectrum"] = [
+        {"n_peaks": s["n_peaks"], "matched": s["all"]["isotopes"], "verified": s["verified"]["isotopes"],
+         "completeness": s["completeness"]}
+        for s in stats
+    ]
+
+    if verbose:
+        print(
+            f"   [PeakID] peaks identified: {details['peak_identification_rate']:.1f}% (all matched isotopes) | "
+            f"{details['verified_peak_identification_rate']:.1f}% (intensity-verified) | "
+            f"line completeness: {details['line_completeness_rate']:.1f}% | "
+            f"{details['mean_peaks_per_spectrum']:.1f} peaks, {details['mean_matched_isotopes']:.1f} matched / "
+            f"{details['mean_verified_isotopes']:.1f} verified isotopes per spectrum"
         )
-    else:
-        isotope_dict = {}
+    return details
 
-    iso_json_path = output_dir / f"{stem}_isotopes.json"
-    with open(iso_json_path, "w", encoding="utf-8") as jf:
-        json.dump(isotope_dict, jf, indent=2)
 
-    return (
-        float(np.mean(rates_without_secondary)),
-        float(np.mean(rates_with_secondary)),
-    )
+def calculate_peak_identification_rate(gen_data, gen_coeffs, return_details=False, **kwargs):
+    """Two rates: (% peaks from ANY matched isotope, % peaks from intensity-VERIFIED isotopes).
+    See ``calculate_identification_metrics`` for the arguments."""
+    d = calculate_identification_metrics(gen_data, gen_coeffs, **kwargs)
+    if return_details:
+        return d
+    return d["peak_identification_rate"], d["verified_peak_identification_rate"]
 
-    
+
+def calculate_line_completeness_rate(gen_data, gen_coeffs, return_details=False, **kwargs):
+    """% of lines stronger than each isotope's weakest detected line that are present.
+    See ``calculate_identification_metrics`` for the arguments."""
+    d = calculate_identification_metrics(gen_data, gen_coeffs, **kwargs)
+    return d if return_details else d["line_completeness_rate"]
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
@@ -252,6 +485,11 @@ if __name__ == "__main__":
         default=None,
         help="Path to spectrum_matrix.npy",
     )
+    parser.add_argument("--peak_method", choices=["savgol", "smoothed"], default="savgol",
+                        help="Peak extractor for the identification-rate baseline.")
+    parser.add_argument("--peak_samples", type=int, default=200,
+                        help="Number of real spectra used for the identification-rate baseline.")
+    parser.add_argument("--skip_peak_id", action="store_true", help="Skip the identification-rate baseline.")
     args = parser.parse_args()
 
     data_path = args.data_path
@@ -317,3 +555,24 @@ if __name__ == "__main__":
     ndb_score = baseline_ndb_data["ndb_score"]
     max_bins = baseline_ndb_data["max_bins"]
     print(f"Baseline NDB Score:             {ndb_score} / {max_bins} bins")
+
+    coeff_path = Path(data_path).parent / "coeff_matrix.npy"
+    if args.skip_peak_id:
+        pass
+    elif coeff_path.exists():
+        raw_counts = np.load(data_path).astype(np.float32)[indices]
+        raw_coeffs = np.load(coeff_path).astype(np.float64)[indices]
+        n_peak = min(args.peak_samples, len(raw_counts))
+        print(f"\n--- Peak identification on {n_peak} real spectra (method: {args.peak_method}) ---")
+        real_id = calculate_identification_metrics(
+            raw_counts[:n_peak],
+            raw_coeffs[:n_peak],
+            max_val=None,      # raw counts
+            bounds_path=None,  # raw keV coefficients
+            method=args.peak_method,
+        )
+        print(f"Baseline Peak Identification Rate (all matched):  {real_id['peak_identification_rate']:.2f}%")
+        print(f"Baseline Peak Identification Rate (verified):     {real_id['verified_peak_identification_rate']:.2f}%")
+        print(f"Baseline Line Completeness Rate:                  {real_id['line_completeness_rate']:.2f}%")
+    else:
+        print(f"\nSkipping peak identification baseline: {coeff_path} not found.")

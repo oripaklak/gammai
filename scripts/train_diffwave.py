@@ -32,7 +32,7 @@ from utils.checkpoints import CheckpointManager
 from utils.create_nda import apply_nda_mutations
 from utils.dataset import from_path
 import utils.helpers as helpers
-from utils.metrics import calculate_f_mem, calculate_fid, calculate_kid, calculate_peak_identification_rate
+from utils.metrics import calculate_f_mem, calculate_fid, calculate_kid, calculate_identification_metrics
 from utils.plot import plot_noise_schedule
 
 
@@ -86,6 +86,12 @@ class DiffWaveLearner:
         self.vae_cfg = config.get("vae", {})
         self.vae_enabled = self.vae_cfg.get("enabled", False)
         self.f_mem_threshold = config["metrics"]["f_mem_threshold"]
+        self.peak_id_cfg = dict(config["metrics"].get("peak_identification", {}) or {})
+        _paths = config["paths"]
+        self.bounds_path = os.path.join(
+            _paths.get("dataset_dir", os.path.join(_paths["base_dir"], _paths["dataset_name"])),
+            "global_calib_bounds.json",
+        )
 
         # Strategy Switch
         # Rule 1: vae = True  -> use_nda = True, LimitedDataLoss
@@ -204,32 +210,52 @@ class DiffWaveLearner:
                     global_step=self.step,
                     max_val=self.max_val,
                     compressor=self.compressor if self.vae_enabled else None,
+                    sample_real_coeffs=self.eval_cfg.get("sample_real_coeffs", False),
                 )
 
                 all_gen_data.append(gen_signal.cpu().numpy())
-                all_gen_coeffs.append(gen_coeffs.cpu().numpy())
+                if gen_coeffs is not None:  # None when calibration is disabled
+                    all_gen_coeffs.append(gen_coeffs.cpu().numpy())
                 generated_so_far += current_batch_size
 
         gen_np = np.concatenate(all_gen_data, axis=0)
-        gen_coeffs_np = np.concatenate(all_gen_coeffs, axis=0)
-        
+        gen_coeffs_np = np.concatenate(all_gen_coeffs, axis=0) if all_gen_coeffs else None
+
+        # In "concat" mode the real signals carry the 4 calibration values at the end;
+        # the generated signals do not (they are split off), so compare like with like.
+        calib_cfg = self.config.get("calibration", {})
+        if calib_cfg.get("enabled", False) and calib_cfg.get("conditioning_method", "concat") == "concat":
+            real_np = real_np[:, : gen_np.shape[1]]
+
         try:
             fd_score = calculate_fid(real_np, gen_np)
             kid_score = calculate_kid(real_np, gen_np)
             f_mem_percentage = calculate_f_mem(gen_np, real_np, k=self.f_mem_threshold)
-            peak_identification_percentage = calculate_peak_identification_rate(gen_np,gen_coeffs_np)
-            if self.track_cfg["enabled"]:
-                wandb.log(
-                    {
-                        "eval/FID": fd_score,
-                        "eval/KID": kid_score,
-                        "eval/f_mem": f_mem_percentage,
-                        "eval/peak_identification": peak_identification_percentage,
-                    },
-                    step=self.step,
+            log_dict = {
+                "eval/FID": fd_score,
+                "eval/KID": kid_score,
+                "eval/f_mem": f_mem_percentage,
+            }
+            peak_msg = ""
+            if self.peak_id_cfg.get("enabled", True):
+                peak_id = calculate_identification_metrics(
+                    gen_np,
+                    gen_coeffs_np,
+                    max_val=self.max_val,
+                    bounds_path=self.bounds_path,
+                    **{k: v for k, v in self.peak_id_cfg.items() if k != "enabled"},
                 )
+                log_dict["eval/peak_identification"] = peak_id["peak_identification_rate"]
+                log_dict["eval/peak_identification_verified"] = peak_id["verified_peak_identification_rate"]
+                log_dict["eval/line_completeness"] = peak_id["line_completeness_rate"]
+                peak_msg = (f" | PeakID: {peak_id['peak_identification_rate']:.1f}% "
+                            f"(verified {peak_id['verified_peak_identification_rate']:.1f}%) | "
+                            f"Completeness: {peak_id['line_completeness_rate']:.1f}%")
+            if self.track_cfg["enabled"]:
+                wandb.log(log_dict, step=self.step)
             print(
-                f"--> Eval Step {self.step} | FD: {fd_score:.4f} | KD: {kid_score:.4f} | F_Mem: {f_mem_percentage:.1f}"
+                f"--> Eval Step {self.step} | FD: {fd_score:.4f} | KD: {kid_score:.4f} | "
+                f"F_Mem: {f_mem_percentage:.1f}{peak_msg}"
             )
         except Exception as e:
             print(f"\nWarning: Failed to calculate evaluation metrics: {e}")

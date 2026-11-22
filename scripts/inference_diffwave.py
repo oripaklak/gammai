@@ -14,7 +14,7 @@ from models.compressor import create_compressor
 from models.diffwave import DiffWave
 import utils.helpers as helpers
 from utils.plot import plot_and_save_spectra, plot_diffusion_step
-from utils.spectrum_analysis import save_extracted_peaks_to_files_smoothed, unnormalize_coeffs
+from utils.spectrum_analysis import save_extracted_peaks_to_files_smoothed, unnormalize_coeffs, normalize_coeffs
 
 
 def run_reverse_diffusion_loop(
@@ -66,9 +66,9 @@ def run_reverse_diffusion_loop(
             )
             sampled_raw = raw_coeffs[indices]
             try:
-                norm_coeffs = helpers.normalize_coeffs(sampled_raw, bounds_path=str(bounds_path))
+                norm_coeffs = normalize_coeffs(sampled_raw, bounds_path=str(bounds_path))
             except TypeError:
-                norm_coeffs = helpers.normalize_coeffs(sampled_raw)
+                norm_coeffs = normalize_coeffs(sampled_raw)
             conditioner = torch.from_numpy(norm_coeffs).float().to(device)
         else:
             conditioner = torch.rand(num_samples, num_params, device=device)
