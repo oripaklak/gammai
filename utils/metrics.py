@@ -1,5 +1,6 @@
 import argparse
 import os
+import sys 
 
 import numpy as np
 from scipy import linalg
@@ -8,8 +9,21 @@ from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.neighbors import NearestNeighbors
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+    
+from utils.spectrum_analysis import (
+    INTENSITY_KEY,
+    PEAK_SAVERS,
+    extract_isotopes,
+    load_isotope_dict,
+)
 
-def calculate_fid(real_data, fake_data, eps=1e-6, n_components=128):
+DEFAULT_NUDAT_PATH = PROJECT_ROOT / "data" / "nudat_gamma.json"
+
+
+def calculate_fid(real_data, gen_data, eps=1e-6, n_components=128):
     """Computes the Fréchet Distance between two 1D distributions using PCA.
 
     Calculates the 1D equivalent of FID directly on spectrum data reduced via
@@ -17,15 +31,15 @@ def calculate_fid(real_data, fake_data, eps=1e-6, n_components=128):
     """
     pca = PCA(n_components=n_components)
 
-    # Fit PCA strictly on real data, then project both real and fake spectra
+    # Fit PCA strictly on real data, then project both real and gen spectra
     real_data = pca.fit_transform(real_data)
-    fake_data = pca.transform(fake_data)
+    gen_data = pca.transform(gen_data)
 
     mu1 = np.mean(real_data, axis=0)
     sigma1 = np.cov(real_data, rowvar=False)
 
-    mu2 = np.mean(fake_data, axis=0)
-    sigma2 = np.cov(fake_data, rowvar=False)
+    mu2 = np.mean(gen_data, axis=0)
+    sigma2 = np.cov(gen_data, rowvar=False)
 
     diff = mu1 - mu2
 
@@ -48,19 +62,19 @@ def calculate_fid(real_data, fake_data, eps=1e-6, n_components=128):
     return float(fd)
 
 
-def calculate_kid(real_data, fake_data, degree=3, coef0=1):
+def calculate_kid(real_data, gen_data, degree=3, coef0=1):
     """Computes Unbiased Maximum Mean Discrepancy (MMD) using a polynomial
     kernel."""
-    fake_data = np.squeeze(fake_data)
+    gen_data = np.squeeze(gen_data)
 
     gamma = 1.0 / real_data.shape[1]
 
     K_XX = (gamma * (real_data @ real_data.T) + coef0) ** degree
-    K_YY = (gamma * (fake_data @ fake_data.T) + coef0) ** degree
-    K_XY = (gamma * (real_data @ fake_data.T) + coef0) ** degree
+    K_YY = (gamma * (gen_data @ gen_data.T) + coef0) ** degree
+    K_XY = (gamma * (real_data @ gen_data.T) + coef0) ** degree
 
     m = real_data.shape[0]
-    n = fake_data.shape[0]
+    n = gen_data.shape[0]
 
     mmd_xx = (np.sum(K_XX) - np.trace(K_XX)) / (m * (m - 1))
     mmd_yy = (np.sum(K_YY) - np.trace(K_YY)) / (n * (n - 1))
@@ -70,12 +84,10 @@ def calculate_kid(real_data, fake_data, degree=3, coef0=1):
     return float(kid_equivalent)
 
 
-def calculate_ndb(
-    real_data, fake_data, n_clusters=50, alpha=0.05, random_state=42
-):
+def calculate_ndb(real_data, gen_data, n_clusters=50, alpha=0.05, random_state=42):
     """Computes Number of Statistically-Different Bins (NDB) for 1D spectra."""
     X = np.atleast_2d(real_data)
-    Y = np.atleast_2d(fake_data)
+    Y = np.atleast_2d(gen_data)
 
     m = X.shape[0]
     n = Y.shape[0]
@@ -86,22 +98,22 @@ def calculate_ndb(
     kmeans.fit(X)
 
     real_labels = kmeans.predict(X)
-    fake_labels = kmeans.predict(Y)
+    gen_labels = kmeans.predict(Y)
 
     real_counts = np.bincount(real_labels, minlength=n_clusters)
-    fake_counts = np.bincount(fake_labels, minlength=n_clusters)
+    gen_counts = np.bincount(gen_labels, minlength=n_clusters)
 
     ndb_score = 0
     bin_results = []
 
     for i in range(n_clusters):
         count_real = real_counts[i]
-        count_fake = fake_counts[i]
+        count_gen = gen_counts[i]
 
         p_p = count_real / m
-        p_q = count_fake / n
+        p_q = count_gen / n
 
-        P_pooled = (count_real + count_fake) / (m + n)
+        P_pooled = (count_real + count_gen) / (m + n)
 
         if P_pooled == 0 or P_pooled == 1:
             p_val = 1.0
@@ -121,7 +133,7 @@ def calculate_ndb(
         bin_results.append({
             "bin": i,
             "real_count": count_real,
-            "fake_count": count_fake,
+            "gen_count": count_gen,
             "p_value": p_val,
             "significant_diff": is_different,
         })
@@ -167,6 +179,60 @@ def calculate_f_mem(gen_data, real_data, k=1 / 3):
 
     return f_mem_percentage
 
+def calculate_peak_identification_rate(gen_data, gen_coeffs, args):
+
+    # Load NuDat gamma database
+    nudat_db = load_isotope_dict(DEFAULT_NUDAT_PATH)
+
+    # Extract peaks and save them as one .txt report
+    if args.method == "savgol":
+        peak_kwargs = dict(
+            min_prominence=args.min_prominence,
+            min_distance=args.min_distance,
+            window_len=args.window_len,
+        )
+    else:
+        peak_kwargs = dict(
+            confidence_factor=args.confidence_factor,
+            fwhm=args.fwhm,
+            smoothing_iterations=args.smoothing_iterations,
+            min_distance=args.min_distance,
+            min_energy=args.extract_min_energy,
+        )
+
+    peaks_txt_path = "temp.txt"
+    PEAK_SAVERS[args.method](
+        gen_data,
+        save_dir=str(output_dir),
+        calib_coeffs=gen_coeffs,
+        bounds_path=args.bounds_path,
+        filename=peaks_txt_path.name,
+        **peak_kwargs,
+    )
+
+    # Identify isotopes, explain leftover peaks, check intensities
+    if nudat_db is not None and calib_coeffs is not None:
+        isotope_dict = extract_isotopes(
+            peaks_txt_path,
+            nudat_db,
+            intensity_threshold=args.intensity_threshold,
+            energy_tol=args.energy_tol,
+            min_energy=args.min_energy,
+            require_all=not args.allow_partial_lines,
+            spectra=spectra_batch,
+            calib_coeffs=gen_coeffs,
+            bounds_path=args.bounds_path,
+            annotate_secondary=true,
+            check_intensities=false,
+        )
+    else:
+        isotope_dict = {}
+
+    iso_json_path = output_dir / f"{stem}_isotopes.json"
+    with open(iso_json_path, "w", encoding="utf-8") as jf:
+        json.dump(isotope_dict, jf, indent=2)
+        
+    
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(

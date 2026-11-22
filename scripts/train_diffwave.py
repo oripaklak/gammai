@@ -32,7 +32,7 @@ from utils.checkpoints import CheckpointManager
 from utils.create_nda import apply_nda_mutations
 from utils.dataset import from_path
 import utils.helpers as helpers
-from utils.metrics import calculate_f_mem, calculate_fid, calculate_kid
+from utils.metrics import calculate_f_mem, calculate_fid, calculate_kid, calculate_peak_identification_rate
 from utils.plot import plot_noise_schedule
 
 
@@ -182,7 +182,8 @@ class DiffWaveLearner:
         real_np = np.concatenate(all_real_data, axis=0)[:num_samples_to_generate]
 
         # Reverse diffusion generation
-        all_fake_data = []
+        all_gen_data = []
+        all_gen_coeffs = []
         generated_so_far = 0
 
         with torch.no_grad():
@@ -194,7 +195,7 @@ class DiffWaveLearner:
                     self.track_dir_eval if generated_so_far == 0 else None
                 )
 
-                fake_signal, _ = run_reverse_diffusion_loop(
+                gen_signal, gen_coeffs = run_reverse_diffusion_loop(
                     model=model_to_eval,
                     config=self.config,
                     num_samples=current_batch_size,
@@ -205,23 +206,25 @@ class DiffWaveLearner:
                     compressor=self.compressor if self.vae_enabled else None,
                 )
 
-                all_fake_data.append(fake_signal.cpu().numpy())
+                all_gen_data.append(gen_signal.cpu().numpy())
+                all_gen_coeffs.append(gen_coeffs.cpu().numpy())
                 generated_so_far += current_batch_size
 
-        fake_np = np.concatenate(all_fake_data, axis=0)
-
+        gen_np = np.concatenate(all_gen_data, axis=0)
+        gen_coeffs_np = np.concatenate(all_gen_coeffs, axis=0)
+        
         try:
-            fd_score = calculate_fid(real_np, fake_np)
-            kid_score = calculate_kid(real_np, fake_np)
-            f_mem_percentage = calculate_f_mem(
-                fake_np, real_np, k=self.f_mem_threshold
-            )
+            fd_score = calculate_fid(real_np, gen_np)
+            kid_score = calculate_kid(real_np, gen_np)
+            f_mem_percentage = calculate_f_mem(gen_np, real_np, k=self.f_mem_threshold)
+            peak_identification_percentage = calculate_peak_identification_rate(gen_np,gen_coeffs_np)
             if self.track_cfg["enabled"]:
                 wandb.log(
                     {
                         "eval/FID": fd_score,
                         "eval/KID": kid_score,
                         "eval/f_mem": f_mem_percentage,
+                        "eval/peak_identification": peak_identification_percentage,
                     },
                     step=self.step,
                 )
