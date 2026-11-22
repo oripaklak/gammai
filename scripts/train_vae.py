@@ -37,7 +37,7 @@ def evaluate(model, dataloader, device, latent_dim, current_epoch, eval_track_di
     raw_model.eval()
 
     all_real_data = []
-    all_fake_data = []
+    all_gen_data = []
 
     with torch.no_grad():
         for val_batch in dataloader:
@@ -52,17 +52,17 @@ def evaluate(model, dataloader, device, latent_dim, current_epoch, eval_track_di
                 generated_batch = generated_batch.squeeze(1)
 
             all_real_data.append(real_batch.detach().cpu().numpy())
-            all_fake_data.append(generated_batch.detach().cpu().numpy())
+            all_gen_data.append(generated_batch.detach().cpu().numpy())
 
     real_np = np.concatenate(all_real_data, axis=0)
-    fake_np = np.concatenate(all_fake_data, axis=0)
+    gen_np = np.concatenate(all_gen_data, axis=0)
 
     metrics = {}
 
     # 1. Metrics Calculation
     try:
-        fd_score = calculate_fid(real_np, fake_np)
-        kid_score = calculate_kid(real_np, fake_np)
+        fd_score = calculate_fid(real_np, gen_np)
+        kid_score = calculate_kid(real_np, gen_np)
         metrics["eval/FID"] = fd_score
         metrics["eval/KID"] = kid_score
         print(f"--> Eval Epoch {current_epoch} | FD: {fd_score:.4f} | KD: {kid_score:.4f}")
@@ -76,14 +76,14 @@ def evaluate(model, dataloader, device, latent_dim, current_epoch, eval_track_di
 
         # Unnormalize to raw integer counts if max_val is provided
         if max_val is not None:
-            fake_counts = helpers.unnormalize(fake_np[:3], max_val)
-            fake_counts = np.clip(np.round(fake_counts), a_min=0, a_max=None)
+            gen_counts = helpers.unnormalize(gen_np[:3], max_val)
+            gen_counts = np.clip(np.round(gen_counts), a_min=0, a_max=None)
         else:
-            fake_counts = fake_np[:3]
+            gen_counts = gen_np[:3]
 
         # Call the helper function
         plot_and_save_spectra(
-            generated_counts=fake_counts,
+            generated_counts=gen_counts,
             save_dir=epoch_save_dir,
             model_name=f"VAE_Epoch_{current_epoch}",
             detect_peaks=False,
