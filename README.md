@@ -84,6 +84,9 @@ All spectrum-analysis code lives in `utils/spectrum_analysis/`:
 | `secondary_peaks.py` | One `check_*` function per phenomenon (escape, annihilation, X-ray escape, fluorescence, Compton edge, backscatter, true / gamma+X / random summing, LLD threshold, background & activation, statistical artefacts) |
 | `intensity_check.py` | `check_intensity_consistency`: do peak areas follow the NuDat intensities after efficiency correction? |
 | `calibration.py` | `compute_energies`, `normalize_coeffs`, `unnormalize_coeffs`, `resolve_calibration` |
+| `assignment.py` | One peak -> one isotope: half-life prior (decay factor), weak lines of identified isotopes, decay-chain partners |
+| `half_lives.json` | Half-life, supported half-life and decay-chain ancestors for every NuDat isotope (rebuild: `scripts/build_half_lives.py`) |
+| `viewer.py` | Interactive zoomable HTML viewer (`make_spectrum_viewer`) |
 
 **Extract peaks, identify isotopes and plot a single spectrum:**
 ```bash
@@ -94,13 +97,28 @@ python scripts/extract_and_plot_peaks.py data/BAQ/spectra_txt/Y88-CMI2020-5cm-15
 python scripts/extract_and_plot_peaks.py data/BAQ/spectra_txt/Y88-CMI2020-5cm-150321-50.txt --method smoothed --fwhm 8
 ```
 Outputs are written to `results/extracted_peaks/<spectrum name>/<method>/`:
-`<name>_peaks.txt`, `<name>_isotopes.json` and `<name>_spectrum.png`.
+`<name>_peaks.txt`, `<name>_isotopes.json`, `<name>_spectrum.png` and `<name>_viewer.html`.
+
+**Interactive viewer:** add `--gui` to open `<name>_viewer.html` in your browser (it is written on every run).
+Drag or scroll to zoom, double-click to reset, hover a marker for details. Besides the located peaks it shows
+*possible missed peaks* (relaxed search, >= 3 sigma in the raw counts; `--missed-sigma`) and *expected lines*
+of identified isotopes that should be visible (predicted area above the detection limit) but were not located.
+The file embeds plotly.js and works offline; `--viewer-cdn` makes it smaller but needs internet.
+
+**One peak -> one isotope:** contested peaks are given to the most likely isotope, judged by how many peaks it
+explains, the intensity check and its half-life. Weak NuDat lines (below the matching threshold) of an identified
+isotope may claim peaks (e.g. 133Ba 160.6 keV, 0.64 %). Only decay-chain partners emitting the same line share a
+peak (113Sn / 113mIn at 391.7 keV). The reasoning is written to `peak_assignment` in the JSON.
+If you know the sample age, pass `--sample-age-days`; isotopes are then weighted by the decay factor
+f = 2^(-t/T1/2) (the factor radprocalculator.com/Decay.aspx returns). Without it a soft prior with
+`--typical-delay-days 1` is used. Use `--no-exclusive` for the old behaviour.
 
 `<name>_isotopes.json` contains:
 * `<isotope>`: matched peak energies.
 * `secondary_peaks`: notes explaining peaks that are not emission lines, e.g.
   `"813.47": ["[supported] Double escape (DEP): of 1835.46 keV (88Y); expected 813.46 keV, delta = +0.01 keV."]`.
   `[supported]` = tight energy match with the expected shape; `[possible]` = looser match or needs a background / settings check.
+* `peak_assignment`: for contested peaks, which isotope was chosen and why (half-lives of the rejected candidates).
 * `doesn't belong to any isotopes`: peaks with no explanation at all.
 * `intensity_consistency`: per isotope a `verdict`, a `consistency_score` (0-1, chi-square p-value) and a per-line table.
   Lines that NuDat says should be clearly visible but are missing lower the score.

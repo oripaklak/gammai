@@ -15,7 +15,10 @@ from utils.spectrum_analysis import (
     PEAK_SAVERS,
     extract_isotopes,
     load_isotope_dict,
+    load_peaks,
+    resolve_calibration,
 )
+from utils.spectrum_analysis.viewer import make_spectrum_viewer
 
 DEFAULT_RESULTS_ROOT = PROJECT_ROOT / "results" / "extracted_peaks"
 DEFAULT_NUDAT_PATH = PROJECT_ROOT / "data" / "nudat_gamma.json"
@@ -135,6 +138,19 @@ def main():
                         help="Allow isotope match even if weaker lines above T are not all detected.")
     parser.add_argument("--no-secondary", action="store_true", help="Skip the secondary-peak explanations.")
     parser.add_argument("--no-intensity-check", action="store_true", help="Skip the intensity-consistency metric.")
+    parser.add_argument("--no-exclusive", action="store_true",
+                        help="Allow one peak to be assigned to several isotopes (old behaviour).")
+    parser.add_argument("--sample-age-days", type=float, default=None,
+                        help="Time from production / reference date to measurement (days). Isotopes are "
+                             "weighted by the decay factor f = 2^(-t/T1/2).")
+    parser.add_argument("--typical-delay-days", type=float, default=1.0,
+                        help="Soft half-life prior when the sample age is unknown (days).")
+    parser.add_argument("--gui", action="store_true", help="Open the interactive zoomable viewer when done.")
+    parser.add_argument("--no-viewer", action="store_true", help="Do not write the interactive viewer.")
+    parser.add_argument("--missed-sigma", type=float, default=3.0,
+                        help="Significance (raw counts) for 'possible missed peak' markers in the viewer.")
+    parser.add_argument("--viewer-cdn", action="store_true",
+                        help="Load plotly.js from the internet (small file) instead of embedding it (~4 MB).")
     args = parser.parse_args()
 
     input_path = Path(args.spectrum_file)
@@ -212,6 +228,9 @@ def main():
             bounds_path=args.bounds_path,
             annotate_secondary=not args.no_secondary,
             check_intensities=not args.no_intensity_check,
+            exclusive_assignment=not args.no_exclusive,
+            decay_time_s=None if args.sample_age_days is None else args.sample_age_days * 86400.0,
+            typical_delay_s=args.typical_delay_days * 86400.0,
         )
     else:
         isotope_dict = {}
@@ -241,6 +260,29 @@ def main():
     if default_plot.exists():
         default_plot.replace(output_dir / f"{stem}_spectrum.png")
         
+    # 7. Interactive, zoomable viewer
+    if not args.no_viewer:
+        try:
+            viewer_path = make_spectrum_viewer(
+                spectrum,
+                resolve_calibration(calib_coeffs[0], args.bounds_path) if calib_coeffs is not None else None,
+                load_peaks(peaks_txt_path).get(1, []),
+                result=isotope_dict,
+                nudat_db=nudat_db,
+                save_path=output_dir / f"{stem}_viewer.html",
+                title=stem,
+                method=args.method,
+                peak_kwargs=peak_kwargs,
+                energy_tol=args.energy_tol,
+                min_energy=args.min_energy,
+                offline=not args.viewer_cdn,
+                min_candidate_sigma=args.missed_sigma,
+                open_browser=args.gui,
+            )
+            print(f"Interactive viewer: {viewer_path}")
+        except ImportError as exc:
+            print(f"Skipping interactive viewer: {exc}")
+
     print(f"All outputs saved in: {output_dir}")
 
 

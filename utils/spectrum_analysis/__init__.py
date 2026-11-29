@@ -20,11 +20,21 @@ from .intensity_check import (
     estimate_relative_efficiency,
     observed_relative_intensities,
 )
+from .assignment import (
+    decay_factor,
+    load_half_lives,
+    pretty_isotope_name,
+    resolve_peak_assignments,
+    robust_calibration_offset,
+    time_factor,
+)
 from .isotope_identification import (
+    ASSIGNMENT_KEY,
     INTENSITY_KEY,
     SECONDARY_KEY,
     UNASSIGNED_KEY,
     extract_isotopes,
+    identify_isotope_lines,
     load_isotope_dict,
     match_isotope_lines,
 )

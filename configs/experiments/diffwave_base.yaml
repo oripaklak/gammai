@@ -85,4 +85,7 @@ metrics:
     accept_single_line: false  # single-line isotopes cannot be verified by the intensity check
     min_line_intensity: 1.0    # weakest NuDat line (%) used by the intensity check / completeness
     completeness_use_efficiency: false  # rank lines by I*eps(E) instead of I
+    exclusive_assignment: true # one peak -> one isotope (half-life prior, weak lines, decay chains)
+    typical_delay_s: 86400     # half-life prior when the sample age is unknown (1 day)
+    weak_line_floor: 0.1       # weakest NuDat line (%) of an established isotope that may claim a peak
     max_samples: 100           # spectra evaluated per eval step (runtime control)

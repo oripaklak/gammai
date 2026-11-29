@@ -16,14 +16,12 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from utils.spectrum_analysis import (  # noqa: E402
     annotate_secondary_peaks,
-    check_intensity_consistency,
     compute_energies,
-    estimate_calibration_offset,
     get_peak_extractor,
+    identify_isotope_lines,
     load_isotope_dict,
     load_peaks,
     make_efficiency,
-    match_isotope_lines,
     resolve_calibration,
 )
 
@@ -281,23 +279,17 @@ def _analyze_spectrum(counts, coeffs, nudat_db, extractor, peak_kwargs, cfg):
     if not counted:
         return empty
 
-    isotope_lines = match_isotope_lines(
-        energies, nudat_db, cfg["intensity_threshold"], cfg["energy_tol"], cfg["min_energy"], cfg["require_all"]
+    ident = identify_isotope_lines(
+        energies, nudat_db, intensity_threshold=cfg["intensity_threshold"], energy_tol=cfg["energy_tol"],
+        min_energy=cfg["min_energy"], require_all=cfg["require_all"], spectrum=counts, coeffs=coeffs,
+        check_intensities=True, efficiency=cfg["efficiency"], rel_sys_unc=cfg["rel_sys_unc"],
+        intensity_check_min_line=cfg["min_line_intensity"], exclusive_assignment=cfg["exclusive_assignment"],
+        decay_time_s=cfg["decay_time_s"], typical_delay_s=cfg["typical_delay_s"],
+        weak_line_floor=cfg["weak_line_floor"],
     )
+    isotope_lines, report, offset = ident["isotope_lines"], ident["intensity_report"] or {}, ident["calib_offset"]
     if not isotope_lines:
         return empty
-    offset = estimate_calibration_offset(isotope_lines)
-    by_energy = {}
-    for iso, lines in isotope_lines.items():
-        for m in lines:
-            by_energy.setdefault(m["obs_energy"], []).append(iso)
-
-    report = check_intensity_consistency(
-        counts, coeffs, isotope_lines, nudat_db=nudat_db, isotopes_by_energy=by_energy,
-        calib_offset=offset, efficiency=cfg["efficiency"], rel_sys_unc=cfg["rel_sys_unc"],
-        min_line_intensity=cfg["min_line_intensity"], min_energy=cfg["min_energy"],
-        peak_energies=energies, energy_tol=cfg["energy_tol"],
-    )
     all_isos = set(isotope_lines)
     verified = {iso for iso in all_isos if passed_intensity_check(report.get(iso, {}), cfg["accept_single_line"])}
 
@@ -349,6 +341,10 @@ def calculate_identification_metrics(
     efficiency=None,
     rel_sys_unc=0.2,
     completeness_use_efficiency=False,
+    exclusive_assignment=True,
+    decay_time_s=None,
+    typical_delay_s=86400.0,
+    weak_line_floor=0.1,
     max_samples=None,
     verbose=True,
 ):
@@ -374,6 +370,10 @@ def calculate_identification_metrics(
         min_line_intensity: weakest NuDat line (%) used by the intensity check and completeness.
         efficiency: detector efficiency for the intensity check (None = generic HPGe shape).
         completeness_use_efficiency: rank lines by I * eps(E) instead of I in the completeness metric.
+        exclusive_assignment: one peak -> one isotope (half-life prior, weak lines, decay chains).
+        decay_time_s / typical_delay_s: sample age if known (f = 2^(-t/T1/2)), otherwise a soft
+            half-life prior with this typical delay.
+        weak_line_floor: weakest NuDat line (%) of an established isotope that may claim a peak.
         max_samples: evaluate only the first N spectra.
     """
     nan = float("nan")
@@ -400,6 +400,8 @@ def calculate_identification_metrics(
         require_all=require_all, count_secondary=count_secondary, accept_single_line=accept_single_line,
         min_line_intensity=min(min_line_intensity, intensity_threshold), efficiency=efficiency,
         rel_sys_unc=rel_sys_unc, completeness_efficiency=efficiency if completeness_use_efficiency else None,
+        exclusive_assignment=exclusive_assignment, decay_time_s=decay_time_s, typical_delay_s=typical_delay_s,
+        weak_line_floor=weak_line_floor,
     )
     nudat_db = _load_nudat(nudat_path)
     extractor = get_peak_extractor(method)

@@ -45,12 +45,14 @@ def _candidate_lines(iso, matched, nudat_db, min_line_intensity, e_min, e_max, p
 
 
 def _group_unresolved(lines, coeffs, L):
-    """Lines closer than ~1 FWHM cannot be separated: treat them as one observable."""
+    """Lines closer than ~1 FWHM, or assigned to the same observed peak, cannot be
+    separated: treat them as one observable (their intensities add up)."""
     groups = []
     for ln in lines:
         fw = expected_fwhm_channels(ln["ref_energy"], coeffs, L)
         ch = energy_to_channel(ln["ref_energy"], coeffs, L)
-        if groups and abs(ch - groups[-1]["channel_ref"]) < fw:
+        same_peak = groups and ln["obs_energy"] is not None and ln["obs_energy"] == groups[-1]["obs_energy"]
+        if groups and (same_peak or abs(ch - groups[-1]["channel_ref"]) < fw):
             g = groups[-1]
             g["members"].append(ln)
             if ln["obs_energy"] is not None and g["obs_energy"] is None:
@@ -118,6 +120,11 @@ def check_intensity_consistency(
             # Another reported peak this close contaminates the simple window
             # measurement: the line is "blended" and left out of the chi^2.
             neighbours = [c for c in peak_channels if 0.5 < abs(c - ch) < (2.5 if g["obs_energy"] else 3.0) * fw]
+            # The observed peak belongs to ANOTHER isotope (e.g. a weak 131I line under the
+            # big 133Ba 81 keV peak): its area cannot be attributed to this isotope.
+            owners = isotopes_by_energy.get(g["obs_energy"], []) if g["obs_energy"] is not None else []
+            if owners and iso not in owners:
+                neighbours = neighbours or [ch]
             m = measure_peak(spectrum, e_ref, coeffs, channel=ch, avoid_channels=peak_channels)
             x = float(sum(ln["intensity"] * eps(ln["ref_energy"]) for ln in g["members"]))
             shared = [o for o in isotopes_by_energy.get(g["obs_energy"], []) if o != iso]
@@ -169,7 +176,9 @@ def check_intensity_consistency(
             r["pull_sigma"] = round(float(pull), 2)
         for r in all_rows:
             if r["blended"] and "expected_area" not in r:
-                r["note"] = "blended with a neighbouring peak - not used in the score"
+                owners = [o for o in isotopes_by_energy.get(r["observed_keV"], []) if o != iso]
+                r["note"] = (f"peak belongs to {', '.join(owners)} - not used in the score" if owners
+                             else "blended with a neighbouring peak - not used in the score")
 
         missing = [r for r in rows if not r["detected"] and r["pull_sigma"] < -3.0]
         undetected_present = [r for r in rows if not r["detected"] and r["net_area"] > 3 * r["net_area_unc"]]

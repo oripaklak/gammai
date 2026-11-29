@@ -7,3 +7,4 @@ scikit-learn==1.7.2
 matplotlib==3.10.9
 tqdm==4.67.3
 wandb==0.28.0
+plotly>=5.18
